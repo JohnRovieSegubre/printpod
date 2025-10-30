@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Print Kiosk</title>
+    <!-- Include Tailwind CSS for styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Include Stripe.js for payment processing -->
+    <script src="https://js.stripe.com/v3/"></script>
+</head>
+<body class="bg-gray-100 flex items-center justify-center h-screen font-sans">
+
+    <!-- Container for the entire kiosk flow -->
+    <div class="w-full max-w-md p-8 space-y-6 bg-white rounded-lg shadow-md">
+
+        <!-- Step 1: Code Entry (Initially Visible) -->
+        <div id="code-container">
+            <h1 class="text-3xl font-bold text-center text-gray-800">Print Kiosk</h1>
+            <p class="text-center text-gray-600">Enter your 6-digit code to retrieve your print job.</p>
+            <div class="mt-6">
+                <input type="text" id="code-input" placeholder="_ _ _ _ _ _" maxlength="6" class="w-full px-4 py-3 text-3xl text-center tracking-[1.5em] font-mono bg-gray-50 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500">
+            </div>
+            <button id="fetch-job-button" class="mt-6 w-full px-4 py-3 text-white bg-blue-600 rounded-md hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-opacity-50">
+                Get Print Job
+            </button>
+        </div>
+
+        <!-- Step 2: Payment (Initially Hidden) -->
+        <div id="payment-container" style="display: none;" class="space-y-4">
+            <h2 class="text-2xl font-bold text-gray-800">Payment Details</h2>
+            <div>
+                <p class="text-gray-600">File: <span id="filename-display" class="font-medium text-gray-900"></span></p>
+                <p class="text-gray-600">Total: <span id="price-display" class="font-bold text-2xl text-gray-900"></span></p>
+            </div>
+            
+            <!-- This form will contain the Stripe Payment Element -->
+            <form id="payment-form">
+                <div id="payment-element" class="p-3 border rounded-md bg-gray-50">
+                    <!-- Stripe.js will inject the payment form here -->
+                </div>
+                <button id="pay-button" class="mt-6 w-full px-4 py-3 text-white bg-green-600 rounded-md hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-green-500">
+                    <span id="button-text">Pay and Print</span>
+                    <span id="spinner" style="display: none;">Processing...</span>
+                </button>
+            </form>
+        </div>
+
+        <!-- Message Area for errors and success -->
+        <div id="message-area" class="text-center font-medium"></div>
+    </div>
+
+    <script>
+        // --- 1. INITIALIZE STRIPE (fetch publishable key from server) ---
+        // We fetch the publishable key from the server so the front-end uses the same Stripe account
+        let stripe;
+        (async function initStripe() {
+            try {
+                const resp = await fetch('/publishable-key');
+                const j = await resp.json();
+                const pk = j && j.publishableKey;
+                if (!pk) {
+                    throw new Error('Publishable key not available on server. Check STRIPE_PUBLISHABLE_KEY in .env and restart server.');
+                }
+                stripe = Stripe(pk);
+            } catch (err) {
+                console.error('Failed to initialize Stripe:', err);
+                showMessage('Payment unavailable: server key missing. Notify admin.', 'error');
+            }
+        })();
+
+        // --- 2. GET REFERENCES TO HTML ELEMENTS ---
+        const codeContainer = document.getElementById('code-container');
+        const paymentContainer = document.getElementById('payment-container');
+        const fetchJobButton = document.getElementById('fetch-job-button');
+        const payButton = document.getElementById('pay-button');
+        const codeInput = document.getElementById('code-input');
+        const messageArea = document.getElementById('message-area');
+        const filenameDisplay = document.getElementById('filename-display');
+        const priceDisplay = document.getElementById('price-display');
+
+        // Global variables to hold Stripe elements and the print code
+        let elements;
+        let paymentElementMounted = false;
+        let printCode;
+
+        // --- 3. HANDLE "GET PRINT JOB" BUTTON CLICK ---
+        fetchJobButton.addEventListener('click', async () => {
+            printCode = codeInput.value.trim();
+            if (printCode.length !== 6) {
+                showMessage('Please enter a valid 6-digit code.', 'error');
+                return;
+            }
+            
+            showMessage('Fetching your print job...', 'loading');
+            
+            try {
+                // Call our backend endpoint to get payment details
+                const response = await fetch('/get-payment-details', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ printCode }),
+                });
+
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.error || 'Failed to fetch payment details.');
+                }
+
+                // Now that we have the clientSecret, initialize Stripe Elements
+                await initializeStripeElements(data.clientSecret);
+
+                // Update the UI
+                filenameDisplay.textContent = data.filename;
+                priceDisplay.textContent = `$${(data.price / 100).toFixed(2)}`;
+                
+                // Show the payment form and hide the code entry
+                codeContainer.style.display = 'none';
+                paymentContainer.style.display = 'block';
+                messageArea.textContent = ''; // Clear loading message
+
+            } catch (error) {
+                console.error('Error fetching job:', error);
+                showMessage(error.message || 'Failed to fetch job', 'error');
+            }
+        });
+
+        // --- 4. INITIALIZE AND MOUNT STRIPE PAYMENT ELEMENT ---
+        async function initializeStripeElements(clientSecret) {
+            if (!stripe) {
+                throw new Error('Stripe not initialized (publishable key missing).');
+            }
+            paymentElementMounted = false;
+            elements = stripe.elements({ clientSecret });
+            // Create and mount the Payment Element and wait for it to be mounted
+            const paymentEl = elements.create('payment');
+            paymentEl.mount('#payment-element');
+            // quick check loop to confirm mount (Stripe does not return a mount promise)
+            const start = Date.now();
+            while (!document.querySelector('#payment-element .__PrivateStripeElement') && Date.now() - start < 5000) {
+                // eslint-disable-next-line no-await-in-loop
+                await new Promise((r) => setTimeout(r, 100));
+            }
+            // if the element didn't appear, throw a helpful error so caller shows message
+            if (!document.querySelector('#payment-element .__PrivateStripeElement')) {
+                throw new Error('Failed to mount Payment Element. See console for Stripe API errors (client_secret/account mismatch).');
+            }
+            paymentElementMounted = true;
+        }
+
+        // --- 5. HANDLE "PAY AND PRINT" BUTTON CLICK ---
+        payButton.addEventListener('click', async (event) => {
+            event.preventDefault(); // Prevent default form submission
+            setLoading(true);
+
+            try {
+                // Ensure the Payment Element is mounted before confirming
+                if (!paymentElementMounted || !elements) {
+                    throw new Error('Payment form not ready. Please wait a moment and try again.');
+                }
+                // Confirm the payment with Stripe (use if_required to stay on kiosk)
+                const { error } = await stripe.confirmPayment({
+                    elements,
+                    confirmParams: { return_url: window.location.href },
+                    redirect: 'if_required'
+                });
+
+                if (error) {
+                    // This handles payment failures (e.g., declined card)
+                    throw new Error(error.message);
+                }
+
+                // If payment is successful, call our server's /print endpoint
+                showMessage('Payment successful! Sending to printer...', 'loading');
+                
+                const printResponse = await fetch('/print', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    // server expects { code }
+                    body: JSON.stringify({ code: printCode }),
+                });
+
+                const printResult = await printResponse.json();
+                
+                if (!printResponse.ok) {
+                    throw new Error(printResult.error || 'Failed to send print job.');
+                }
+
+                // Show the final success message!
+                paymentContainer.innerHTML = ''; // Clear the payment form
+                showMessage('Print job sent successfully! Your file has been securely deleted.', 'success');
+
+            } catch (error) {
+                console.error('Payment or print error:', error);
+                showMessage(error.message || 'Payment or print failed.', 'error');
+                setLoading(false);
+            }
+        });
+
+        // --- 6. UTILITY FUNCTIONS ---
+        
+        // Helper function to show messages to the user
+        function showMessage(message, type = 'info') {
+            messageArea.textContent = message;
+            if (type === 'error') {
+                messageArea.className = 'text-center font-medium text-red-600';
+            } else if (type === 'success') {
+                messageArea.className = 'text-center font-medium text-green-600 text-xl';
+            } else {
+                messageArea.className = 'text-center font-medium text-gray-600';
+            }
+        }
+
+        // Helper function to show/hide the loading spinner on the pay button
+        function setLoading(isLoading) {
+            payButton.disabled = isLoading;
+            const spinner = document.getElementById('spinner');
+            const btnText = document.getElementById('button-text');
+            if (spinner) spinner.style.display = isLoading ? 'inline' : 'none';
+            if (btnText) btnText.style.display = isLoading ? 'none' : 'inline';
+        }
+
+    </script>
+</body>
+</html>
